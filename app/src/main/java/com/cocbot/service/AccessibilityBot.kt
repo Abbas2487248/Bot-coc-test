@@ -2,6 +2,7 @@ package com.cocbot.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.Intent
 import android.graphics.Path
 import android.graphics.PointF
 import android.util.Log
@@ -19,14 +20,21 @@ class AccessibilityBot : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
-        Log.d(TAG, "AccessibilityBot terhubung")
+        Log.i(TAG, "Accessibility service connected")
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        if (instance === this) instance = null
+        Log.i(TAG, "Accessibility service unbound")
+        return super.onUnbind(intent)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
     override fun onInterrupt() {}
 
     override fun onDestroy() {
-        instance = null
+        if (instance === this) instance = null
+        Log.i(TAG, "Accessibility service destroyed")
         super.onDestroy()
     }
 
@@ -113,27 +121,32 @@ class AccessibilityBot : AccessibilityService() {
         endX: Float, endY: Float,
         duration: Long
     ): Boolean = suspendCancellableCoroutine { cont ->
-        val path = Path().apply {
-            moveTo(startX, startY)
-            lineTo(endX, endY)
-        }
-
-        val stroke = GestureDescription.StrokeDescription(path, 0, duration)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-
-        val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription) {
-                if (cont.isActive) cont.resume(true)
+        try {
+            val path = Path().apply {
+                moveTo(startX, startY)
+                lineTo(endX, endY)
             }
 
-            override fun onCancelled(gestureDescription: GestureDescription) {
-                Log.w(TAG, "Gesture dibatalkan")
+            val stroke = GestureDescription.StrokeDescription(path, 0, duration.coerceAtLeast(1L))
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+
+            val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription) {
+                    if (cont.isActive) cont.resume(true)
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription) {
+                    Log.w(TAG, "Gesture cancelled")
+                    if (cont.isActive) cont.resume(false)
+                }
+            }, null)
+
+            if (!dispatched) {
+                Log.e(TAG, "Gesture dispatch rejected")
                 if (cont.isActive) cont.resume(false)
             }
-        }, null)
-
-        if (!dispatched) {
-            Log.e(TAG, "Gesture gagal di-dispatch")
+        } catch (e: Exception) {
+            Log.e(TAG, "Gesture dispatch failed", e)
             if (cont.isActive) cont.resume(false)
         }
     }
