@@ -756,7 +756,7 @@ class MainActivity : AppCompatActivity() {
             val message = if (!isAccessibilityServiceEnabled()) {
                 "Aktifkan COC Bot Accessibility dulu!"
             } else {
-                "Accessibility aktif tetapi servis belum tersambung. Matikan lalu aktifها kembali."
+                "Accessibility aktif tetapi servis belum tersambung. Matikan lalu aktifkan kembali."
             }
             Toast.makeText(this, message, Toast.LENGTH_LONG).show()
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
