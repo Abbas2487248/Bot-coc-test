@@ -3,6 +3,7 @@ package com.cocbot.service
 import android.app.*
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
@@ -10,8 +11,12 @@ import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
+import androidx.core.app.ServiceCompat
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -37,7 +42,7 @@ class ScreenCaptureService : Service() {
                 putExtra("resultCode", resultCode)
                 putExtra("data", data)
             }
-            context.startForegroundService(intent)
+            androidx.core.content.ContextCompat.startForegroundService(context, intent)
         }
 
         fun stop(context: Context) {
@@ -48,6 +53,15 @@ class ScreenCaptureService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var projectionCallbackRegistered = false
+
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            Log.i(TAG, "MediaProjection stopped by system or user")
+            releaseCaptureResources(stopProjection = false)
+            stopSelf()
+        }
+    }
 
     private val _latestBitmap = MutableStateFlow<Bitmap?>(null)
     val latestBitmap: StateFlow<Bitmap?> = _latestBitmap
@@ -59,26 +73,55 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIF_ID, buildNotification())
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIF_ID,
+                    buildNotification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+            } else {
+                startForeground(NOTIF_ID, buildNotification())
+            }
 
-        val resultCode = intent?.getIntExtra("resultCode", Activity.RESULT_CANCELED) ?: return START_NOT_STICKY
-        val data = intent.getParcelableExtra<Intent>("data") ?: return START_NOT_STICKY
+            val resultCode = intent?.getIntExtra("resultCode", Activity.RESULT_CANCELED)
+                ?: throw IllegalArgumentException("Missing MediaProjection result code")
+            val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
+                intent.getParcelableExtra("data", Intent::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra("data")
+            }
+            if (resultCode != Activity.RESULT_OK || data == null) {
+                throw IllegalArgumentException("MediaProjection permission result is invalid")
+            }
 
-        val projectionManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        mediaProjection = projectionManager.getMediaProjection(resultCode, data)
+            val projectionManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            mediaProjection = projectionManager.getMediaProjection(resultCode, data)
+                ?: throw IllegalStateException("Unable to obtain MediaProjection")
 
-        setupVirtualDisplay()
-
-        return START_STICKY
+            // Android 14 requires a callback to be registered before createVirtualDisplay().
+            mediaProjection?.registerCallback(projectionCallback, Handler(Looper.getMainLooper()))
+            projectionCallbackRegistered = true
+            setupVirtualDisplay()
+            return START_NOT_STICKY
+        } catch (e: Exception) {
+            Log.e(TAG, "Unable to start screen capture", e)
+            releaseCaptureResources(stopProjection = true)
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
     }
 
     private fun setupVirtualDisplay() {
-        imageReader = ImageReader.newInstance(
+        val reader = ImageReader.newInstance(
             SCREEN_WIDTH,
             SCREEN_HEIGHT,
             PixelFormat.RGBA_8888,
             2
         )
+        imageReader = reader
 
         virtualDisplay = mediaProjection?.createVirtualDisplay(
             "COCBotCapture",
@@ -86,17 +129,16 @@ class ScreenCaptureService : Service() {
             SCREEN_HEIGHT,
             SCREEN_DPI,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader?.surface,
+            reader.surface,
             null,
             null
-        )
+        ) ?: throw IllegalStateException("Unable to create virtual display")
 
-        Log.d(TAG, "VirtualDisplay berhasil dibuat: ${SCREEN_WIDTH}x${SCREEN_HEIGHT}")
+        Log.d(TAG, "VirtualDisplay created: ${SCREEN_WIDTH}x${SCREEN_HEIGHT}")
     }
 
     /**
-     * Ambil screenshot terbaru
-     * Dipanggil dari BotService setiap cycle
+     * Capture the latest screenshot. Called by BotService during each cycle.
      */
     fun captureScreen(): Bitmap? {
         val image = imageReader?.acquireLatestImage() ?: return null
@@ -115,9 +157,10 @@ class ScreenCaptureService : Service() {
             )
             bitmap.copyPixelsFromBuffer(buffer)
 
-            // Crop jika ada padding
             val croppedBitmap = if (rowPadding > 0) {
-                Bitmap.createBitmap(bitmap, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT)
+                Bitmap.createBitmap(bitmap, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT).also {
+                    bitmap.recycle()
+                }
             } else {
                 bitmap
             }
@@ -125,18 +168,44 @@ class ScreenCaptureService : Service() {
             _latestBitmap.value = croppedBitmap
             croppedBitmap
         } catch (e: Exception) {
-            Log.e(TAG, "Gagal capture screen", e)
+            Log.e(TAG, "Screen capture failed", e)
             null
         } finally {
             image.close()
         }
     }
 
-    override fun onDestroy() {
+    private fun releaseCaptureResources(stopProjection: Boolean) {
         virtualDisplay?.release()
+        virtualDisplay = null
         imageReader?.close()
-        mediaProjection?.stop()
-        instance = null
+        imageReader = null
+        val projection = mediaProjection
+        mediaProjection = null
+        if (projection != null) {
+            if (projectionCallbackRegistered) {
+                try {
+                    projection.unregisterCallback(projectionCallback)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Unable to unregister projection callback", e)
+                }
+                projectionCallbackRegistered = false
+            }
+            if (stopProjection) {
+                try {
+                    projection.stop()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Unable to stop projection cleanly", e)
+                }
+            }
+        }
+        _latestBitmap.value?.recycle()
+        _latestBitmap.value = null
+    }
+
+    override fun onDestroy() {
+        releaseCaptureResources(stopProjection = true)
+        if (instance === this) instance = null
         super.onDestroy()
     }
 
@@ -154,7 +223,7 @@ class ScreenCaptureService : Service() {
     private fun buildNotification(): Notification {
         return NotificationCompat.Builder(this, NOTIF_CHANNEL)
             .setContentTitle("COC Bot")
-            .setContentText("Screen capture aktif")
+            .setContentText("Screen capture active")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setOngoing(true)
             .build()
