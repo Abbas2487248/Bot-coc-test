@@ -54,6 +54,7 @@ class ScreenCaptureService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var projectionCallbackRegistered = false
+    private val bitmapLock = Any()
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -123,6 +124,46 @@ class ScreenCaptureService : Service() {
         )
         imageReader = reader
 
+        reader.setOnImageAvailableListener({ source ->
+            val image = source.acquireLatestImage() ?: return@setOnImageAvailableListener
+            try {
+                val plane = image.planes.firstOrNull()
+                    ?: throw IllegalStateException("ImageReader returned no image planes")
+                val buffer = plane.buffer
+                val pixelStride = plane.pixelStride
+                val rowStride = plane.rowStride
+                if (pixelStride <= 0) throw IllegalStateException("Invalid pixel stride: $pixelStride")
+                val rowPadding = rowStride - pixelStride * SCREEN_WIDTH
+                val paddedWidth = SCREEN_WIDTH + (rowPadding / pixelStride)
+                val padded = Bitmap.createBitmap(
+                    paddedWidth,
+                    SCREEN_HEIGHT,
+                    Bitmap.Config.ARGB_8888
+                )
+                buffer.rewind()
+                padded.copyPixelsFromBuffer(buffer)
+                val frame = if (paddedWidth != SCREEN_WIDTH) {
+                    Bitmap.createBitmap(padded, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT).also {
+                        padded.recycle()
+                    }
+                } else {
+                    padded
+                }
+
+                synchronized(bitmapLock) {
+                    val previous = _latestBitmap.value
+                    _latestBitmap.value = frame
+                    if (previous != null && previous !== frame && !previous.isRecycled) {
+                        previous.recycle()
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Unable to decode screen frame", e)
+            } finally {
+                image.close()
+            }
+        }, Handler(Looper.getMainLooper()))
+
         virtualDisplay = mediaProjection?.createVirtualDisplay(
             "COCBotCapture",
             SCREEN_WIDTH,
@@ -134,44 +175,22 @@ class ScreenCaptureService : Service() {
             null
         ) ?: throw IllegalStateException("Unable to create virtual display")
 
-        Log.d(TAG, "VirtualDisplay created: ${SCREEN_WIDTH}x${SCREEN_HEIGHT}")
+        Log.i(TAG, "VirtualDisplay created: ${SCREEN_WIDTH}x${SCREEN_HEIGHT}; waiting for first frame")
     }
 
     /**
-     * Capture the latest screenshot. Called by BotService during each cycle.
+     * Return a safe copy of the most recent frame received from ImageReader.
      */
     fun captureScreen(): Bitmap? {
-        val image = imageReader?.acquireLatestImage() ?: return null
-
-        return try {
-            val planes = image.planes
-            val buffer = planes[0].buffer
-            val pixelStride = planes[0].pixelStride
-            val rowStride = planes[0].rowStride
-            val rowPadding = rowStride - pixelStride * SCREEN_WIDTH
-
-            val bitmap = Bitmap.createBitmap(
-                SCREEN_WIDTH + rowPadding / pixelStride,
-                SCREEN_HEIGHT,
-                Bitmap.Config.ARGB_8888
-            )
-            bitmap.copyPixelsFromBuffer(buffer)
-
-            val croppedBitmap = if (rowPadding > 0) {
-                Bitmap.createBitmap(bitmap, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT).also {
-                    bitmap.recycle()
-                }
-            } else {
-                bitmap
+        synchronized(bitmapLock) {
+            val frame = _latestBitmap.value ?: return null
+            if (frame.isRecycled) return null
+            return try {
+                frame.copy(Bitmap.Config.ARGB_8888, false)
+            } catch (e: Exception) {
+                Log.e(TAG, "Unable to copy latest screen frame", e)
+                null
             }
-
-            _latestBitmap.value = croppedBitmap
-            croppedBitmap
-        } catch (e: Exception) {
-            Log.e(TAG, "Screen capture failed", e)
-            null
-        } finally {
-            image.close()
         }
     }
 
@@ -199,8 +218,10 @@ class ScreenCaptureService : Service() {
                 }
             }
         }
-        _latestBitmap.value?.recycle()
-        _latestBitmap.value = null
+        synchronized(bitmapLock) {
+            _latestBitmap.value?.let { if (!it.isRecycled) it.recycle() }
+            _latestBitmap.value = null
+        }
     }
 
     override fun onDestroy() {
