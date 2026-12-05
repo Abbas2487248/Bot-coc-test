@@ -73,8 +73,19 @@ class BotService : Service() {
             val acc = AccessibilityBot.instance
             if (acc == null) { BotLogger.error("AccessibilityService tidak aktif!"); delay(3000); continue }
 
-            val ss = ScreenCaptureService.getInstance()?.captureScreen()
-            if (ss == null) { BotLogger.error("Gagal ambil screenshot"); delay(2000); continue }
+            val captureService = ScreenCaptureService.getInstance()
+            if (captureService == null) {
+                BotLogger.error("ScreenCaptureService belum siap; menunggu layanan capture...")
+                delay(1000)
+                continue
+            }
+
+            val ss = captureService.captureScreen()
+            if (ss == null) {
+                BotLogger.error("Belum ada frame screenshot dari ImageReader; periksa izin screen capture dan layar game")
+                delay(1000)
+                continue
+            }
 
             // Cek obstacle dulu setiap cycle
             handleObstacles(ss, acc)
