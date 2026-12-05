@@ -1,6 +1,7 @@
 package com.cocbot
 
 import android.app.Activity
+import android.content.ComponentName
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -33,6 +34,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var scrollLog: ScrollView
     private lateinit var btnPause: Button
     private lateinit var tabContent: LinearLayout
+    private var accessibilityPermissionRow: LinearLayout? = null
+    private var observersStarted = false
 
     // Untuk pilih gambar dari galeri
     private var currentTemplateTarget: String = ""
@@ -144,10 +147,11 @@ class MainActivity : AppCompatActivity() {
         ll.addView(permissionRow("Overlay (Floating Window)", overlayOk, "Grant") {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         })
-        val accOk = AccessibilityBot.instance != null
-        ll.addView(permissionRow("Accessibility Service", accOk, "Buka Settings") {
+        val accRow = permissionRow("Accessibility Service", isAccessibilityServiceEnabled(), "Buka Settings") {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        })
+        }
+        accessibilityPermissionRow = accRow
+        ll.addView(accRow)
 
         tvStatus = TextView(this).apply {
             text = "Status: IDLE"
@@ -239,6 +243,46 @@ class MainActivity : AppCompatActivity() {
         sv.addView(ll)
         tabContent.addView(sv)
         observeBot()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshAccessibilityPermissionRow()
+    }
+
+    private fun isAccessibilityServiceEnabled(): Boolean {
+        val enabled = Settings.Secure.getString(
+            contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ) ?: return false
+        val target = ComponentName(this, AccessibilityBot::class.java)
+        return enabled.split(':').any { entry ->
+            ComponentName.unflattenFromString(entry) == target
+        }
+    }
+
+    private fun refreshAccessibilityPermissionRow() {
+        val row = accessibilityPermissionRow ?: return
+        val enabled = isAccessibilityServiceEnabled()
+        row.setBackgroundColor(
+            if (enabled) Color.parseColor("#0d2e1a") else Color.parseColor("#2e1a0d")
+        )
+        val label = row.getChildAt(0) as? TextView ?: return
+        label.text = "${if (enabled) "✅" else "❌"} Accessibility Service"
+
+        if (enabled && row.childCount > 1) {
+            row.removeViewAt(1)
+        } else if (!enabled && row.childCount == 1) {
+            row.addView(Button(this).apply {
+                text = "Buka Settings"
+                textSize = 11f
+                setBackgroundColor(Color.parseColor("#FF6B35"))
+                setTextColor(Color.WHITE)
+                setOnClickListener {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }
+            })
+        }
     }
 
     private fun showSettingsTab() {
@@ -708,8 +752,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startBot() {
-        if (AccessibilityBot.instance == null) {
-            Toast.makeText(this, "Aktifkan COC Bot Accessibility dulu!", Toast.LENGTH_LONG).show()
+        if (!isAccessibilityServiceEnabled() || AccessibilityBot.instance == null) {
+            val message = if (!isAccessibilityServiceEnabled()) {
+                "Aktifkan COC Bot Accessibility dulu!"
+            } else {
+                "Accessibility aktif tetapi servis belum tersambung. Matikan lalu aktifها kembali."
+            }
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             return
         }
@@ -732,7 +781,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun observeBot() {
-        if (!::tvLog.isInitialized) return
+        if (!::tvLog.isInitialized || observersStarted) return
+        observersStarted = true
         lifecycleScope.launch {
             BotLogger.logs.collectLatest { logs ->
                 tvLog.text = logs.takeLast(80).joinToString("\n") { "[${it.timestamp}] [${it.level.name}] ${it.message}" }
